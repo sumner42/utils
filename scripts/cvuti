@@ -5,37 +5,46 @@ sub usage() { print STDERR
 #
 # PURPOSE: Convert raw UTI log entries for paste into Excel
 #
-# USAGE: cvuti [-v]
+# USAGE: cvuti [-v[v[v]]]
 #
-# ARGUMENTS:
+# OPTIONS:
 #   -v    Verbose mode (writes to STDERR)
 #   -vv   Very verbose mode (writes to STDERR)
+#   -vvv  Very very verbose mode (writes to STDERR)
 #
 # NOTES:
 #   Reads from stdin, writes to stdout.
+#   Rejects misformatted data lines
 #
 # TYPICAL USAGE SCENARIO: 
 #     Copy new UTI calendar logs to OneNote, adding date lines
 #     Copy new additions from OneNote UTI log to clipboard
 #     Open a-shell app
-#     Run: pbpaste | cvuti | pbcopy
+#     Run: pbpaste | cvuti | pbcopy (Note that cvt script does this)
 #     Open UTI Log spreadsheet in Excel app
-#     Paste clipboard into next available line in Excel
+#     Paste clipboard into next available line in Excel spreadsheet
 #
-# INPUT DATA FORMAT - must in groups like this:
+# INPUT DATA FORMAT - must be in dated groups:
 #   8/22:
 #   9:14 am 2 0 2 0
 #   1:40 pm 2 0 2 0 optional comment
-#   10:49 pm 2 0 2 0
+#   4:45 PM 2 0 2 0 uppercase example
+#
+#   12/28/2027:
+#   11:49 pm 2 0 2 0
 #
 # OUTPUT DATA FORMAT:
 #   8/22/2026 9:14 am	2	0	2	0
 #   8/22/2026 1:40 pm	2	0	2	0	optional comment
-#   8/22/2026 10:49 pm	2	0	2	0
+#   8/22/2026 4:45 pm	2	0	2	0	uppercase example
+#   12/28/2027 11:49 pm	2	0	2	0
 #
 # MODIFICATION HISTORY:
 #   2026/09/02, SK Hushing III. Original issue for a-shell.
 #   2026/09/04, SKH. Lots of i/o tweaks, then back to original filter.
+#   2026/10/25, SKH. Check for no date, or am after pm.
+#   2026/12/28, SKH. Reject missing am/pm, handle date with year. 
+#   2026/12/28, SKH. Handle mixed case am/pm.
 ########################################################################
 '; exit }
 
@@ -47,7 +56,6 @@ use Getopt::Long;
 #----[ Initializations ]----#
 my $script = basename($0);
 my $year = (localtime)[5] + 1900;
-my $long_date = "M/D/YYYY";
 
 #----[ Handle command line options ]----#
 my $v = 0;
@@ -59,39 +67,68 @@ GetOptions (
 #----[ Print usage if requested ]----#
 usage() if scalar(@ARGV) > 0 && $ARGV[0] eq "help";
 
-# print STDERR "$script: Verbose mode\n" if $v == 1;
-# print STDERR "$script: Very verbose mode\n" if $v > 1;
-
 #----[ Process standard input stream ]----#
+my $long_date = "";
 my $nread = 0;
 my $nwrite = 0;
+my $last_date = "";
+my $pm_seen = 0;
 
 while (my $line = <STDIN>) {
     chomp($line);
     $nread++;
-    next if $line =~ /^\s*$/;      # Skip blank lines
+
+    #----[ Skip blank, null, comment lines, strip trailing spaces ]----#
+    next if $line =~ /^\s*$/;
+    next if $line =~ /^#/;
+    $line =~ s/\s+$//;
     print STDERR "LINE: ($line)\n" if $v > 1;
 
     #----[ Match date line 8/24: Strip trailing colon, append current year ]----#
-    if ($line =~ /^[0-9]+\/[0-9]+:$/) {
-        print STDERR "  DATE_LINE: ($line)\n" if $v > 1;
-        my $short_date = $line;
-        $short_date =~ s/:$//;
-        $long_date = "$short_date/$year";
-        print STDERR "    long_date: $long_date\n" if $v > 1;
+    if ($line =~ /^[0-9]{1,2}\/[0-9]{1,2}:$/) {
+        print STDERR "  SHORT_DATE_LINE: ($line)\n" if $v > 2;
+        $line =~ s/:$//;
+        $long_date = "$line/$year";
+	$pm_seen = 0;
+        print STDERR "    long_date: $long_date\n" if $v > 2;
+        next;
+
+    #----[ Match long date line 12/28/2027: Strip trailing colon ]----#
+    } elsif ($line =~ /^[0-9]{1,2}\/[0-9]{1,2}\/[0-9]{4}:$/) {
+        print STDERR "  LONG_DATE_LINE: ($line)\n" if $v > 2;
+        $line =~ s/:$//;
+        $long_date = $line;
+	$year = (split('/', $long_date))[2];
+	$pm_seen = 0;
+        print STDERR "    long_date: $long_date year: $year\n" if $v > 2;
         next;
 
     #----[ Match data lines starting with timestamp like 8:12 or 11:17 ]----#
-    } elsif ($line =~ /^[0-9]+:[0-9]+/) {
-        print STDERR "  DATA_LINE: ($line)\n" if $v > 1;
+    } elsif ($line =~ /^[0-9]{1,2}:[0-9]{1,2} [ap]m\b/i) {
+        print STDERR "  DATA_LINE: ($line)\n" if $v > 2;
 
-        #----[ Split line into tokens ]----#
-        my @tokens = split(' ', $line);
-        my $nf = scalar(@tokens);
-        print STDERR "    n_tokens: ($nf)\n" if $v > 1;
+	#----[ Abort if time/data encountered before a date ]----#
+	if ($long_date eq "") {
+	    die "$script: * line ($nread) Data misformatted - missing date\n";
+	}
 
-        #----[ Grab time + AM/PM ]----#
-        my $time_stamp = join(' ', @tokens[0..1]);
+	#----[ Split line into tokens ]----#
+	my @tokens = split(' ', $line);
+	my $nf = scalar(@tokens);
+	print STDERR "  n_tokens: ($nf)\n" if $v > 2;
+	die "$script: * line ($nread) not enough data items\n" if $nf < 6;
+
+	#----[ Abort if pm before am on same day ]----#
+	my $ampm = lc($tokens[1]);
+	if ($ampm eq "pm") {
+	    $pm_seen = 1;
+	} elsif ($ampm eq "am" && $pm_seen && $long_date eq $last_date) {
+	    die "$script: * line ($nread) am after pm on $long_date\n";
+	}
+	$last_date = $long_date;
+
+        #----[ Grab time + am/pm ]----#
+        my $time_stamp = $tokens[0] . ' ' . $ampm;
 
         #----[ Grab the 4 data fields, joined by tabs ]----#
         my $data_cols  = join("\t", @tokens[2..5]);
@@ -108,8 +145,9 @@ while (my $line = <STDIN>) {
         print "$out\n";
         $nwrite++;
     } else {
-        print STDERR "  UNRECOGNIZED: ($line)\n" if $v > 1;
+        die "$script: * (line $nread): unrecognized ($line)\n";
     }
 }
 
+#----[ Print a summary line with verbose mode ]----#
 print STDERR "$script: read $nread, wrote $nwrite lines\n" if $v > 0;
